@@ -1,0 +1,1190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<title>Lava Orbit - Free HTML5 Game</title>
+<meta charset="UTF-8">
+<meta name="description" content="Play Lava Orbit - Tap to jump between rings and dodge the lava blob. Free hyper-casual game, no install.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta property="og:title" content="Lava Orbit — Dodge the Lava Surge">
+<meta property="og:description" content="One tap. Two rings. The lava is always chasing you.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/lava-orbit/">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Lava Orbit — Dodge the Lava Surge">
+<meta name="twitter:description" content="One tap. Two rings. The lava is always chasing you.">
+<meta name="theme-color" content="#ff4400">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #0a0a0f;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    font-family: 'Arial', sans-serif;
+    touch-action: none;
+  }
+  #gameWrapper {
+    position: relative;
+    width: 100%;
+    max-width: 420px;
+    height: 100%;
+    max-height: 750px;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div id="gameWrapper">
+  <canvas id="c"></canvas>
+</div>
+<script>
+(function(){
+'use strict';
+
+// ─── CANVAS SETUP ────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrapper = document.getElementById('gameWrapper');
+let W, H, DPR;
+
+function resize() {
+  const rect = wrapper.getBoundingClientRect();
+  W = rect.width; H = rect.height;
+  DPR = window.devicePixelRatio || 1;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ─── CONSTANTS ───────────────────────────────────────────────────────────────
+const INNER_R_RATIO = 0.18;
+const OUTER_R_RATIO = 0.33;
+const PLAYER_RADIUS = 9;
+const BLOB_RADIUS = 13;
+const COMET_PARTICLES = 8;
+const TWO_PI = Math.PI * 2;
+
+// ─── CHALLENGE PARAM ─────────────────────────────────────────────────────────
+const urlParams = new URLSearchParams(window.location.search);
+const challengeScore = parseInt(urlParams.get('challenge')) || 0;
+
+// ─── GAME STATE ──────────────────────────────────────────────────────────────
+let state = 'start';
+let score = 0;
+let bestScore = parseInt(localStorage.getItem('lavaOrbitBest') || '0');
+let gameTime = 0;
+let hueBase = 20; // orange
+
+// Player
+let player = {
+  angle: Math.PI / 2,      // start at bottom
+  ring: 'outer',           // 'inner' | 'outer'
+  speed: 0.012,            // radians per frame
+  goldTimer: 0,
+  jumpParticles: [],
+  cometTrail: []
+};
+
+// Blobs array
+let blobs = [];
+
+// Ring gaps array
+let gaps = [];
+
+// Particles
+let particles = [];
+let ambientEmbers = [];
+
+// Core cracks
+let cracks = [];
+
+// UI floaters
+let floaters = [];
+
+// Screen shake
+let shakeX = 0, shakeY = 0, shakeMag = 0, shakeFrames = 0;
+
+// Multiplier
+let multiplier = 1;
+let comboCount = 0;
+let multiplierDisplaySize = 32;
+let multiplierTargetSize = 32;
+
+// Near miss
+let nearMissTimer = 0;
+
+// Score slam
+let scoreSlamScale = 1;
+let scoreSlamTarget = 1;
+
+// Share button
+let shareVisible = false;
+let shareTimer = 0;
+
+// Fake-out flash
+let ringFlashes = []; // {ring, timer}
+
+// Fever
+let feverMode = false;
+
+// Gap warning timers
+let gapWarnings = []; // {angle, ring, timer, active}
+
+// ─── MULBERRY32 PRNG ─────────────────────────────────────────────────────────
+let seed = Date.now() >>> 0;
+function rng() {
+  seed += 0x6D2B79F5;
+  let t = seed;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+function rngRange(a, b) { return a + rng() * (b - a); }
+
+// ─── GEOMETRY HELPERS ────────────────────────────────────────────────────────
+function cx() { return W / 2; }
+function cy() { return H / 2; }
+function innerR() { return Math.min(W, H) * INNER_R_RATIO; }
+function outerR() { return Math.min(W, H) * OUTER_R_RATIO; }
+function ringRadius(ring) { return ring === 'inner' ? innerR() : outerR(); }
+
+function orbX(angle, ring) { return cx() + Math.cos(angle) * ringRadius(ring); }
+function orbY(angle, ring) { return cy() + Math.sin(angle) * ringRadius(ring); }
+
+function angleDiff(a, b) {
+  // returns signed difference from a to b, -PI..PI
+  let d = ((b - a) % TWO_PI + TWO_PI) % TWO_PI;
+  if (d > Math.PI) d -= TWO_PI;
+  return d;
+}
+
+// ─── DIFFICULTY PARAMS ───────────────────────────────────────────────────────
+function getDifficulty() {
+  let s = score;
+  let blobSpeed, spawnInterval, maxBlobs, hasGaps, doubleSurge;
+  if (s <= 10) {
+    blobSpeed = 0.018; spawnInterval = 280; maxBlobs = 1; hasGaps = false; doubleSurge = false;
+  } else if (s <= 25) {
+    blobSpeed = 0.018 + (s - 10) * 0.0012; spawnInterval = 240 - (s - 10) * 2; maxBlobs = 2; hasGaps = false; doubleSurge = false;
+  } else if (s <= 50) {
+    blobSpeed = 0.030 + (s - 25) * 0.0006; spawnInterval = 210 - (s - 25) * 1.5; maxBlobs = 2; hasGaps = true; doubleSurge = false;
+  } else if (s <= 80) {
+    blobSpeed = 0.045 + (s - 50) * 0.0004; spawnInterval = 170 - (s - 50) * 0.8; maxBlobs = 3; hasGaps = true; doubleSurge = true;
+  } else {
+    blobSpeed = 0.06; spawnInterval = 120; maxBlobs = 4; hasGaps = true; doubleSurge = true;
+  }
+  blobSpeed = Math.min(blobSpeed, 0.068);
+  spawnInterval = Math.max(spawnInterval, 110);
+  feverMode = s >= 81;
+  return { blobSpeed, spawnInterval, maxBlobs, hasGaps, doubleSurge };
+}
+
+// ─── INIT / RESET ────────────────────────────────────────────────────────────
+let spawnTimer = 0;
+let nextSpawnInterval = 280;
+
+function resetGame() {
+  score = 0;
+  gameTime = 0;
+  hueBase = 20;
+  feverMode = false;
+
+  player.angle = Math.PI / 2;
+  player.ring = 'outer';
+  player.speed = 0.012;
+  player.goldTimer = 0;
+  player.jumpParticles = [];
+  player.cometTrail = [];
+
+  blobs = [];
+  gaps = [];
+  particles = [];
+  ambientEmbers = [];
+  cracks = [];
+  floaters = [];
+  gapWarnings = [];
+  ringFlashes = [];
+
+  shakeX = 0; shakeY = 0; shakeMag = 0; shakeFrames = 0;
+  multiplier = 1; comboCount = 0;
+  multiplierDisplaySize = 32; multiplierTargetSize = 32;
+  nearMissTimer = 0;
+  scoreSlamScale = 1; scoreSlamTarget = 1;
+  shareVisible = false; shareTimer = 0;
+
+  spawnTimer = 0;
+  nextSpawnInterval = 280;
+
+  // spawn initial blob
+  spawnBlob('outer');
+}
+
+// ─── SPAWN BLOB ───────────────────────────────────────────────────────────────
+function spawnBlob(ring) {
+  // spawn 180 degrees behind player
+  let spawnAngle = player.angle + Math.PI;
+  let diff = rngRange(-0.3, 0.3);
+  spawnAngle += diff;
+  let d = getDifficulty();
+  blobs.push({
+    angle: spawnAngle,
+    ring: ring,
+    speed: d.blobSpeed * (0.85 + rng() * 0.3),
+    jitter: Array.from({length:6}, () => rngRange(-3, 3)),
+    drip: [],
+    exploded: false
+  });
+}
+
+// ─── SPAWN GAP ────────────────────────────────────────────────────────────────
+function spawnGap() {
+  // gap is always on outer ring for fairness
+  let angle = rngRange(0, TWO_PI);
+  let size = rngRange(0.4, 0.7); // radians
+  gaps.push({
+    angle: angle,
+    size: size,
+    ring: 'outer',
+    warningTimer: 24, // frames of amber flash
+    active: false
+  });
+  gapWarnings.push({angle, size, ring:'outer', timer: 24});
+}
+
+// ─── CHECK GAP COLLISION ─────────────────────────────────────────────────────
+function inGap(angle, ring) {
+  if (ring === 'inner') return false;
+  for (let g of gaps) {
+    if (!g.active) continue;
+    let start = g.angle;
+    let end = g.angle + g.size;
+    // normalize angle
+    let a = ((angle % TWO_PI) + TWO_PI) % TWO_PI;
+    let s = ((start % TWO_PI) + TWO_PI) % TWO_PI;
+    let e = ((end % TWO_PI) + TWO_PI) % TWO_PI;
+    if (s < e) {
+      if (a >= s && a <= e) return true;
+    } else {
+      if (a >= s || a <= e) return true;
+    }
+  }
+  return false;
+}
+
+// ─── PARTICLES ───────────────────────────────────────────────────────────────
+function spawnBurst(x, y, count, hue, speed, life) {
+  for (let i = 0; i < count; i++) {
+    let angle = rng() * TWO_PI;
+    let spd = rngRange(speed * 0.4, speed);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd,
+      life: life,
+      maxLife: life,
+      hue: hue + rngRange(-15, 15),
+      radius: rngRange(2, 5),
+      gravity: 0.08
+    });
+  }
+}
+
+function spawnLavaDeath(x, y) {
+  for (let i = 0; i < 20; i++) {
+    let angle = rng() * TWO_PI;
+    let spd = rngRange(3, 10);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd,
+      life: rngRange(30, 60),
+      maxLife: 60,
+      hue: rngRange(0, 40),
+      radius: rngRange(3, 8),
+      gravity: 0.15
+    });
+  }
+}
+
+// ─── CORE CRACK ──────────────────────────────────────────────────────────────
+function addCrack() {
+  let angle = rng() * TWO_PI;
+  let r0 = innerR() * 0.1;
+  let r1 = innerR() * rngRange(0.5, 0.9);
+  cracks.push({
+    angle, r0, r1,
+    jags: Array.from({length: 4}, () => rngRange(-0.12, 0.12)),
+    alpha: 1
+  });
+}
+
+// ─── FLOATER TEXT ────────────────────────────────────────────────────────────
+function spawnFloater(x, y, text, color, size) {
+  floaters.push({ x, y, text, color, size: size || 18, life: 60, maxLife: 60, vy: -1.2 });
+}
+
+// ─── NEAR MISS ───────────────────────────────────────────────────────────────
+let whiteFlashTimer = 0;
+
+function triggerNearMiss(px, py) {
+  score += 3;
+  comboCount++;
+  multiplier = Math.min(multiplier + 1, 5);
+  whiteFlashTimer = 1.0;
+  player.goldTimer = 30;
+  spawnBurst(px, py, 12, 45, 5, 30);
+  spawnFloater(px, py - 20, '+CLOSE!', '#ffd700', 22);
+  nearMissTimer = 0;
+}
+
+// ─── INPUT ────────────────────────────────────────────────────────────────────
+function handleInput() {
+  if (state === 'start') {
+    state = 'playing';
+    resetGame();
+    (window.adsbygoogle = window.adsbygoogle || []).pauseAdRequests = 1;
+    return;
+  }
+  if (state === 'gameover') {
+    state = 'playing';
+    resetGame();
+    (window.adsbygoogle = window.adsbygoogle || []).pauseAdRequests = 1;
+    return;
+  }
+  if (state === 'playing') {
+    doJump();
+  }
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  // Check share button first
+  if (state === 'gameover' && shareVisible && shareBtn) {
+    const rect = canvas.getBoundingClientRect();
+    const mx = (e.clientX - rect.left) * (W / rect.width);
+    const my = (e.clientY - rect.top) * (H / rect.height);
+    if (mx >= shareBtn.x && mx <= shareBtn.x + shareBtn.w &&
+        my >= shareBtn.y && my <= shareBtn.y + shareBtn.h) {
+      doShare();
+      return;
+    }
+  }
+  handleInput();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); handleInput(); }
+});
+
+// ─── JUMP ─────────────────────────────────────────────────────────────────────
+function doJump() {
+  let oldRing = player.ring;
+  let newRing = oldRing === 'outer' ? 'inner' : 'outer';
+
+  // Check gap collision immediately on jump
+  if (inGap(player.angle, newRing)) {
+    triggerDeath();
+    return;
+  }
+
+  // burst particles
+  let px = orbX(player.angle, oldRing);
+  let py = orbY(player.angle, oldRing);
+  spawnBurst(px, py, 12, hueBase + 10, 4, 25);
+
+  player.ring = newRing;
+
+  // check near miss: any blob on newRing within 0.3 rad?
+  for (let b of blobs) {
+    if (b.ring === newRing) {
+      let diff = Math.abs(angleDiff(player.angle, b.angle));
+      if (diff < 0.35 && diff > 0.05) {
+        triggerNearMiss(orbX(player.angle, newRing), orbY(player.angle, newRing));
+      }
+    }
+  }
+}
+
+// ─── DEATH ───────────────────────────────────────────────────────────────────
+let deathFlashTimer = 0;
+
+function triggerDeath() {
+  if (state !== 'playing') return;
+  state = 'gameover';
+
+  (window.adsbygoogle = window.adsbygoogle || []).pauseAdRequests = 0;
+
+  let px = orbX(player.angle, player.ring);
+  let py = orbY(player.angle, player.ring);
+  spawnLavaDeath(px, py);
+  addCrack();
+
+  shakeMag = 6; shakeFrames = 8;
+  deathFlashTimer = 20;
+  scoreSlamScale = 2.5; scoreSlamTarget = 1;
+
+  if (score > bestScore) {
+    bestScore = score;
+    localStorage.setItem('lavaOrbitBest', bestScore);
+  }
+
+  shareTimer = 0;
+  shareVisible = false;
+}
+
+// ─── UPDATE ───────────────────────────────────────────────────────────────────
+let blobFakeoutTimer = 0;
+let lastFrameTime = 0;
+
+function update(ts) {
+  if (state !== 'playing') {
+    if (state === 'gameover') {
+      // update particles even on gameover for death explosion
+      updateParticles();
+      // share button delay
+      shareTimer++;
+      if (shareTimer > 30) shareVisible = true;
+      // score slam
+      scoreSlamScale += (scoreSlamTarget - scoreSlamScale) * 0.15;
+      // shake decay
+      if (shakeFrames > 0) { shakeFrames--; shakeX = (rng()-0.5)*shakeMag; shakeY = (rng()-0.5)*shakeMag; }
+      else { shakeX = 0; shakeY = 0; }
+    }
+    return;
+  }
+
+  gameTime++;
+  let d = getDifficulty();
+
+  // Hue cycling
+  if (feverMode) {
+    hueBase = 0 + Math.sin(gameTime * 0.03) * 10;
+  } else {
+    hueBase = 20 - Math.min(score, 40) * 0.4;
+  }
+
+  // Player orbits clockwise
+  player.angle += player.speed;
+
+  // Comet trail
+  player.cometTrail.unshift({ x: orbX(player.angle, player.ring), y: orbY(player.angle, player.ring), life: COMET_PARTICLES });
+  if (player.cometTrail.length > COMET_PARTICLES) player.cometTrail.pop();
+  for (let t of player.cometTrail) t.life--;
+
+  // Player gold timer
+  if (player.goldTimer > 0) player.goldTimer--;
+
+  // Spawn blobs
+  spawnTimer++;
+  if (spawnTimer >= nextSpawnInterval) {
+    spawnTimer = 0;
+    nextSpawnInterval = d.spawnInterval + rngRange(-20, 20);
+
+    let activeBlobs = blobs.length;
+    if (activeBlobs < d.maxBlobs) {
+      // decide ring
+      let ring = 'outer';
+      if (d.doubleSurge && score > 55 && rng() < 0.45) ring = 'inner';
+
+      // fake-out?
+      if (score >= 30 && rng() < 0.15) {
+        // ring flash only
+        ringFlashes.push({ ring, timer: 20 });
+      } else {
+        spawnBlob(ring);
+        // possibly spawn on other ring for double surge
+        if (d.doubleSurge && activeBlobs < d.maxBlobs - 1 && rng() < 0.35) {
+          let otherRing = ring === 'outer' ? 'inner' : 'outer';
+          setTimeout(() => { if (state === 'playing') spawnBlob(otherRing); }, 600);
+        }
+      }
+    }
+
+    // Gap spawning
+    if (d.hasGaps && rng() < 0.4 && gaps.length < 3) {
+      spawnGap();
+    }
+  }
+
+  // Update blob positions
+  for (let b of blobs) {
+    b.angle += b.speed;
+    // jitter verts
+    for (let i = 0; i < 6; i++) b.jitter[i] += rngRange(-0.5, 0.5);
+    // drip trail
+    b.drip.unshift({ x: orbX(b.angle, b.ring), y: orbY(b.angle, b.ring), r: BLOB_RADIUS * 0.7, life: 18 });
+    if (b.drip.length > 5) b.drip.pop();
+    for (let dr of b.drip) { dr.life--; dr.r *= 0.92; }
+    // check if blob lapped (gone past 2PI), remove if lapped
+    // we track cumulative angle so blobs that go more than 1.5 laps die
+    b._dist = (b._dist || 0) + b.speed;
+    if (b._dist > TWO_PI * 1.5) {
+      b.exploded = true;
+    }
+  }
+  blobs = blobs.filter(b => !b.exploded);
+
+  // Collision detection
+  for (let b of blobs) {
+    if (b.ring !== player.ring) continue;
+    let diff = Math.abs(angleDiff(player.angle, b.angle));
+    if (diff < 0.18) {
+      triggerDeath();
+      return;
+    }
+    // near-miss window: blob is 0.18..0.45 away — track for jump
+    if (diff < 0.45 && diff >= 0.18) {
+      nearMissTimer++;
+    }
+  }
+
+  // Update gaps
+  for (let g of gaps) {
+    if (g.warningTimer > 0) {
+      g.warningTimer--;
+      if (g.warningTimer <= 0) g.active = true;
+    }
+    // gaps slowly rotate
+    g.angle += 0.001;
+  }
+  gapWarnings = gapWarnings.filter(gw => gw.timer > 0);
+  for (let gw of gapWarnings) gw.timer--;
+
+  // Ring flashes
+  for (let rf of ringFlashes) rf.timer--;
+  ringFlashes = ringFlashes.filter(rf => rf.timer > 0);
+
+  // Score: +1 per ~90 frames (roughly 1.5s at 60fps)
+  if (gameTime % 90 === 0) {
+    score++;
+    comboCount++;
+    // multiplier tiers
+    let newMult = 1;
+    if (comboCount >= 20) newMult = 5;
+    else if (comboCount >= 10) newMult = 3;
+    else if (comboCount >= 5) newMult = 2;
+    if (newMult > multiplier) {
+      multiplier = newMult;
+      multiplierTargetSize = 48;
+      spawnFloater(cx(), cy() - outerR() - 30, '×' + multiplier + ' COMBO', '#ff8800', 26);
+    }
+    multiplierDisplaySize += (multiplierTargetSize - multiplierDisplaySize) * 0.2;
+    multiplierTargetSize = Math.max(32, multiplierTargetSize - 2);
+  }
+
+  // Update particles
+  updateParticles();
+
+  // Ambient embers in fever mode
+  if (feverMode) {
+    if (ambientEmbers.length < 20) {
+      ambientEmbers.push({
+        x: rngRange(0, W), y: H + 10,
+        vx: rngRange(-0.5, 0.5), vy: rngRange(-2, -0.8),
+        life: rngRange(60, 120), maxLife: 120,
+        hue: rngRange(0, 40), r: rngRange(1.5, 3.5)
+      });
+    }
+    for (let e of ambientEmbers) { e.x += e.vx; e.y += e.vy; e.life--; }
+    ambientEmbers = ambientEmbers.filter(e => e.life > 0 && e.y > -10);
+  }
+
+  // Floaters
+  for (let f of floaters) { f.y += f.vy; f.life--; }
+  floaters = floaters.filter(f => f.life > 0);
+
+  // Screen shake decay
+  if (shakeFrames > 0) { shakeFrames--; shakeX = (rng()-0.5)*shakeMag; shakeY = (rng()-0.5)*shakeMag; }
+  else { shakeX = 0; shakeY = 0; }
+
+  // White flash decay
+  if (whiteFlashTimer > 0) whiteFlashTimer -= 0.07;
+
+  // Death flash
+  if (deathFlashTimer > 0) deathFlashTimer--;
+}
+
+function updateParticles() {
+  for (let p of particles) {
+    p.x += p.vx; p.y += p.vy;
+    p.vy += p.gravity;
+    p.vx *= 0.97;
+    p.life--;
+  }
+  particles = particles.filter(p => p.life > 0);
+}
+
+// ─── DRAW ─────────────────────────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Background
+  let bgHue = feverMode ? (10 + Math.sin(gameTime * 0.02) * 10) : 250;
+  let bgGrad = ctx.createRadialGradient(cx(), cy(), 0, cx(), cy(), Math.max(W, H) * 0.8);
+  if (feverMode && state === 'playing') {
+    bgGrad.addColorStop(0, `hsl(${bgHue},40%,8%)`);
+    bgGrad.addColorStop(1, `hsl(${bgHue},20%,2%)`);
+  } else {
+    bgGrad.addColorStop(0, '#111118');
+    bgGrad.addColorStop(1, '#020205');
+  }
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Vignette
+  let vig = ctx.createRadialGradient(cx(), cy(), Math.min(W,H)*0.3, cx(), cy(), Math.max(W,H)*0.85);
+  vig.addColorStop(0, 'rgba(0,0,0,0)');
+  vig.addColorStop(1, 'rgba(0,0,0,0.65)');
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, W, H);
+
+  // Ambient embers (fever)
+  for (let e of ambientEmbers) {
+    let a = e.life / e.maxLife;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, e.r, 0, TWO_PI);
+    ctx.fillStyle = `hsla(${e.hue},90%,65%,${a * 0.7})`;
+    ctx.fill();
+  }
+
+  if (state !== 'start') {
+    ctx.save();
+    ctx.translate(shakeX, shakeY);
+    drawGame();
+    ctx.restore();
+  }
+
+  if (whiteFlashTimer > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${Math.min(whiteFlashTimer, 0.5)})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (deathFlashTimer > 0) {
+    ctx.fillStyle = `rgba(255,60,0,${deathFlashTimer / 20 * 0.4})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  if (state === 'start') drawStart();
+  if (state === 'gameover') drawGameOver();
+
+  // Particles always on top
+  drawParticles();
+  drawFloaters();
+}
+
+function drawGame() {
+  // Core
+  drawCore();
+  // Rings
+  drawRings();
+  // Gaps
+  drawGaps();
+  // Blobs
+  for (let b of blobs) drawBlob(b);
+  // Player
+  drawPlayer();
+  // Score HUD
+  drawHUD();
+}
+
+function drawCore() {
+  let t = gameTime;
+  let breathe = 0.95 + 0.05 * Math.sin(t * TWO_PI / 72);
+  let r = innerR() * 0.55 * breathe;
+  let cHue = feverMode ? hueBase : (20 + Math.min(score, 60) * 0.6);
+  let cSat = feverMode ? 100 : (80 + Math.min(score, 40) * 0.5);
+  let cLight = feverMode ? 75 : (55 + Math.min(score, 40) * 0.5);
+
+  // Outer glow
+  let glowGrad = ctx.createRadialGradient(cx(), cy(), r * 0.3, cx(), cy(), r * 2.5);
+  glowGrad.addColorStop(0, `hsla(${cHue},${cSat}%,${cLight}%,0.35)`);
+  glowGrad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.beginPath();
+  ctx.arc(cx(), cy(), r * 2.5, 0, TWO_PI);
+  ctx.fillStyle = glowGrad;
+  ctx.fill();
+
+  // Core body
+  let coreGrad = ctx.createRadialGradient(cx(), cy(), 0, cx(), cy(), r);
+  coreGrad.addColorStop(0, `hsl(${cHue + 30},${Math.min(cSat+10,100)}%,${Math.min(cLight+25,95)}%)`);
+  coreGrad.addColorStop(0.5, `hsl(${cHue},${cSat}%,${cLight}%)`);
+  coreGrad.addColorStop(1, `hsl(${cHue - 10},${cSat}%,${Math.max(cLight-20,15)}%)`);
+  ctx.beginPath();
+  ctx.arc(cx(), cy(), r, 0, TWO_PI);
+  ctx.fillStyle = coreGrad;
+  ctx.fill();
+
+  // Cracks
+  for (let c of cracks) {
+    ctx.save();
+    ctx.translate(cx(), cy());
+    ctx.rotate(c.angle);
+    ctx.beginPath();
+    ctx.moveTo(c.r0, 0);
+    let steps = c.jags.length;
+    for (let i = 0; i < steps; i++) {
+      let ri = c.r0 + (c.r1 - c.r0) * (i + 1) / steps;
+      ctx.lineTo(ri * Math.cos(c.jags[i]), ri * Math.sin(c.jags[i]));
+    }
+    ctx.strokeStyle = `rgba(0,0,0,${c.alpha * 0.8})`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawRings() {
+  let segCount = 40;
+  let segGap = 0.08; // radians gap between segments
+
+  for (let ring of ['inner', 'outer']) {
+    let r = ringRadius(ring);
+    let hasBlob = blobs.some(b => b.ring === ring);
+    let isFaked = ringFlashes.some(rf => rf.ring === ring);
+
+    let hue, sat, light;
+    if (isFaked) {
+      hue = 40; sat = 90; light = 65; // amber
+    } else if (hasBlob) {
+      hue = hueBase; sat = 90; light = 55;
+    } else {
+      hue = 200; sat = 20; light = 40;
+    }
+
+    let segAngle = (TWO_PI - segCount * segGap) / segCount;
+    for (let i = 0; i < segCount; i++) {
+      let startA = i * (segAngle + segGap);
+      let endA = startA + segAngle;
+
+      // check gap
+      let midA = startA + segAngle / 2;
+      let inG = false;
+      if (ring === 'outer') {
+        for (let g of gaps) {
+          if (!g.active) continue;
+          let s = ((g.angle % TWO_PI) + TWO_PI) % TWO_PI;
+          let e = (s + g.size) % TWO_PI;
+          let a = ((midA % TWO_PI) + TWO_PI) % TWO_PI;
+          if (s < e) inG = a >= s && a <= e;
+          else inG = a >= s || a <= e;
+        }
+        // gap warning flash
+        for (let gw of gapWarnings) {
+          let s = ((gw.angle % TWO_PI) + TWO_PI) % TWO_PI;
+          let e = (s + gw.size) % TWO_PI;
+          let a = ((midA % TWO_PI) + TWO_PI) % TWO_PI;
+          let inGW = s < e ? (a >= s && a <= e) : (a >= s || a <= e);
+          if (inGW && gw.timer > 0) {
+            // amber warning
+            hue = 40; sat = 100; light = 70;
+          }
+        }
+      }
+
+      if (inG) {
+        // draw ember sparks in gap
+        if (rng() < 0.15) {
+          let ex = cx() + Math.cos(midA) * r;
+          let ey = cy() + Math.sin(midA) * r;
+          particles.push({
+            x: ex + rngRange(-4,4), y: ey + rngRange(-4,4),
+            vx: rngRange(-0.5,0.5), vy: rngRange(-1.5, -0.5),
+            life: 20, maxLife: 20, hue: 30, radius: 1.5, gravity: 0.05
+          });
+        }
+        continue;
+      }
+
+      ctx.beginPath();
+      ctx.arc(cx(), cy(), r, startA, endA);
+      ctx.strokeStyle = `hsl(${hue},${sat}%,${light}%)`;
+      ctx.lineWidth = ring === 'outer' ? 4 : 3;
+      ctx.globalAlpha = 0.85;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+
+function drawGaps() {
+  // Visual gap zone indicators — ember void
+  for (let g of gaps) {
+    if (!g.active) continue;
+    let r = ringRadius('outer');
+    let steps = 12;
+    for (let i = 0; i < steps; i++) {
+      let a = g.angle + (i / steps) * g.size;
+      let x = cx() + Math.cos(a) * r;
+      let y = cy() + Math.sin(a) * r;
+      ctx.beginPath();
+      ctx.arc(x, y, 3, 0, TWO_PI);
+      let flickerL = 40 + rng() * 30;
+      ctx.fillStyle = `hsla(30,90%,${flickerL}%,0.4)`;
+      ctx.fill();
+    }
+  }
+}
+
+function drawBlob(b) {
+  // Drip trail
+  for (let i = 0; i < b.drip.length; i++) {
+    let dr = b.drip[i];
+    let a = (dr.life / 18) * 0.7;
+    let brightness = 50 + rng() * 20;
+    ctx.beginPath();
+    ctx.arc(dr.x, dr.y, dr.r, 0, TWO_PI);
+    ctx.fillStyle = `hsla(${hueBase - 5},90%,${brightness}%,${a})`;
+    ctx.fill();
+  }
+
+  // Blob body — irregular polygon
+  let bx = orbX(b.angle, b.ring);
+  let by = orbY(b.angle, b.ring);
+  let verts = 6;
+  ctx.beginPath();
+  for (let i = 0; i < verts; i++) {
+    let a = (i / verts) * TWO_PI;
+    let r = BLOB_RADIUS + b.jitter[i % b.jitter.length];
+    let x = bx + Math.cos(a) * r;
+    let y = by + Math.sin(a) * r;
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  let blobGrad = ctx.createRadialGradient(bx, by, 0, bx, by, BLOB_RADIUS + 4);
+  let brightness = 65 + rng() * 15;
+  blobGrad.addColorStop(0, `hsl(${hueBase + 20},100%,${brightness}%)`);
+  blobGrad.addColorStop(0.6, `hsl(${hueBase},95%,50%)`);
+  blobGrad.addColorStop(1, `hsl(${hueBase - 10},90%,35%)`);
+  ctx.fillStyle = blobGrad;
+  ctx.fill();
+
+  // Glow
+  ctx.shadowBlur = 18;
+  ctx.shadowColor = `hsl(${hueBase},100%,55%)`;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+}
+
+function drawPlayer() {
+  let px = orbX(player.angle, player.ring);
+  let py = orbY(player.angle, player.ring);
+  let isGold = player.goldTimer > 0;
+
+  // Comet tail
+  for (let i = 0; i < player.cometTrail.length; i++) {
+    let t = player.cometTrail[i];
+    let a = (i / COMET_PARTICLES) * 0.6;
+    let r = PLAYER_RADIUS * (1 - i / COMET_PARTICLES) * 0.8;
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, r, 0, TWO_PI);
+    ctx.fillStyle = isGold
+      ? `rgba(255,215,0,${a})`
+      : `hsla(${hueBase + 20},90%,60%,${a})`;
+    ctx.fill();
+  }
+
+  // Outer glow
+  let gGrad = ctx.createRadialGradient(px, py, 0, px, py, PLAYER_RADIUS * 3);
+  gGrad.addColorStop(0, isGold ? 'rgba(255,215,0,0.5)' : 'rgba(255,180,60,0.4)');
+  gGrad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.beginPath();
+  ctx.arc(px, py, PLAYER_RADIUS * 3, 0, TWO_PI);
+  ctx.fillStyle = gGrad;
+  ctx.fill();
+
+  // Core
+  let pGrad = ctx.createRadialGradient(px - 2, py - 2, 0, px, py, PLAYER_RADIUS);
+  if (isGold) {
+    pGrad.addColorStop(0, '#fffbe0');
+    pGrad.addColorStop(0.4, '#ffd700');
+    pGrad.addColorStop(1, '#cc8800');
+  } else {
+    pGrad.addColorStop(0, '#ffffff');
+    pGrad.addColorStop(0.3, '#fff0c0');
+    pGrad.addColorStop(1, `hsl(${hueBase + 10},90%,60%)`);
+  }
+  ctx.beginPath();
+  ctx.arc(px, py, PLAYER_RADIUS, 0, TWO_PI);
+  ctx.fillStyle = pGrad;
+  ctx.shadowBlur = 20;
+  ctx.shadowColor = isGold ? '#ffd700' : '#ffffff';
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // Combo float
+  if (comboCount > 1) {
+    let angle = player.angle - Math.PI / 4;
+    let floatR = ringRadius(player.ring) + 20;
+    let fx = cx() + Math.cos(angle) * floatR;
+    let fy = cy() + Math.sin(angle) * floatR;
+    ctx.font = `bold 12px Arial`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffd700';
+    ctx.fillText('×' + comboCount, fx, fy);
+  }
+}
+
+function drawHUD() {
+  // Score top center
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.font = `bold 42px Arial`;
+  ctx.fillStyle = feverMode ? `hsl(${hueBase + 20},100%,70%)` : '#ffffff';
+  ctx.shadowBlur = 8;
+  ctx.shadowColor = `hsl(${hueBase},90%,50%)`;
+  ctx.fillText(score, cx(), 20);
+  ctx.shadowBlur = 0;
+
+  // Multiplier
+  if (multiplier > 1) {
+    ctx.font = `bold ${Math.round(multiplierDisplaySize)}px Arial`;
+    ctx.fillStyle = `hsl(${hueBase + 20},100%,65%)`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText('×' + multiplier, cx(), 70);
+  }
+}
+
+function drawParticles() {
+  for (let p of particles) {
+    let a = p.life / p.maxLife;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.radius * a, 0, TWO_PI);
+    ctx.fillStyle = `hsla(${p.hue},90%,65%,${a * 0.9})`;
+    ctx.fill();
+  }
+}
+
+function drawFloaters() {
+  for (let f of floaters) {
+    let a = f.life / f.maxLife;
+    ctx.font = `bold ${f.size}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.globalAlpha = a;
+    ctx.fillStyle = f.color;
+    ctx.shadowBlur = 10;
+    ctx.shadowColor = f.color;
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ─── SCREENS ──────────────────────────────────────────────────────────────────
+function drawStart() {
+  // Core idle animation
+  let t = Date.now() / 1000;
+  let breathe = 0.95 + 0.05 * Math.sin(t * TWO_PI / 1.2);
+  let r = Math.min(W, H) * INNER_R_RATIO * 0.55 * breathe;
+
+  let glowGrad = ctx.createRadialGradient(cx(), cy(), r*0.3, cx(), cy(), r*3);
+  glowGrad.addColorStop(0, 'rgba(255,120,0,0.3)');
+  glowGrad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.beginPath(); ctx.arc(cx(), cy(), r*3, 0, TWO_PI);
+  ctx.fillStyle = glowGrad; ctx.fill();
+
+  let cGrad = ctx.createRadialGradient(cx(), cy(), 0, cx(), cy(), r);
+  cGrad.addColorStop(0, '#ffeeaa'); cGrad.addColorStop(0.5, '#ff8800'); cGrad.addColorStop(1, '#cc3300');
+  ctx.beginPath(); ctx.arc(cx(), cy(), r, 0, TWO_PI);
+  ctx.fillStyle = cGrad; ctx.fill();
+
+  // Rings decorative
+  [innerR(), outerR()].forEach(rad => {
+    ctx.beginPath();
+    ctx.arc(cx(), cy(), rad, 0, TWO_PI);
+    ctx.strokeStyle = 'rgba(255,100,20,0.35)';
+    ctx.lineWidth = 3; ctx.stroke();
+  });
+
+  // Title
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = `bold 52px Arial`;
+  let titleY = cy() - H * 0.22;
+  // shadow
+  ctx.fillStyle = 'rgba(255,60,0,0.4)';
+  ctx.fillText('LAVA ORBIT', cx() + 2, titleY + 2);
+  // main
+  let tGrad = ctx.createLinearGradient(cx()-110, titleY-25, cx()+110, titleY+25);
+  tGrad.addColorStop(0, '#ff8800'); tGrad.addColorStop(0.5, '#ffdd44'); tGrad.addColorStop(1, '#ff4400');
+  ctx.fillStyle = tGrad;
+  ctx.shadowBlur = 20; ctx.shadowColor = '#ff6600';
+  ctx.fillText('LAVA ORBIT', cx(), titleY);
+  ctx.shadowBlur = 0;
+
+  // Subtitle
+  ctx.font = '16px Arial';
+  ctx.fillStyle = 'rgba(255,180,80,0.8)';
+  ctx.fillText('ONE TAP  •  TWO RINGS  •  NO MERCY', cx(), titleY + 42);
+
+  // Challenge banner
+  if (challengeScore > 0) {
+    ctx.font = 'bold 18px Arial';
+    ctx.fillStyle = '#ffd700';
+    ctx.shadowBlur = 8; ctx.shadowColor = '#ffd700';
+    ctx.fillText(`Can you beat ${challengeScore}?`, cx(), cy() - 30);
+    ctx.shadowBlur = 0;
+  }
+
+  // Best score
+  if (bestScore > 0) {
+    ctx.font = '15px Arial';
+    ctx.fillStyle = 'rgba(255,200,100,0.7)';
+    ctx.fillText(`Best: ${bestScore}`, cx(), cy() + 10);
+  }
+
+  // Tap to start
+  let pulse = 0.7 + 0.3 * Math.abs(Math.sin(t * 2.5));
+  ctx.globalAlpha = pulse;
+  ctx.font = 'bold 24px Arial';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowBlur = 12; ctx.shadowColor = '#ff6600';
+  ctx.fillText('TAP TO START', cx(), cy() + H * 0.22);
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
+
+  // Instructions
+  ctx.font = '13px Arial';
+  ctx.fillStyle = 'rgba(255,180,80,0.5)';
+  ctx.fillText('Tap to jump between rings. Dodge the lava!', cx(), cy() + H * 0.22 + 32);
+}
+
+function drawGameOver() {
+  // Dimmed overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(0, 0, W, H);
+
+  // Draw the game behind (frozen)
+  ctx.save();
+  ctx.translate(shakeX, shakeY);
+  drawCore();
+  ctx.restore();
+
+  let isNewBest = score >= bestScore;
+
+  // NEW BEST label
+  if (isNewBest && score > 0) {
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = 'bold 20px Arial';
+    ctx.shadowBlur = 15; ctx.shadowColor = '#ffd700';
+    ctx.fillStyle = '#ffd700';
+    ctx.fillText('NEW BEST!', cx(), cy() - 100);
+    ctx.shadowBlur = 0;
+  }
+
+  // Score — slams in
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.save();
+  ctx.translate(cx(), cy() - 50);
+  ctx.scale(scoreSlamScale, scoreSlamScale);
+  ctx.font = 'bold 72px Arial';
+  if (isNewBest && score > 0) {
+    ctx.shadowBlur = 30; ctx.shadowColor = '#ffd700';
+    ctx.fillStyle = '#ffd700';
+  } else {
+    ctx.shadowBlur = 20; ctx.shadowColor = '#ff6600';
+    ctx.fillStyle = '#ffffff';
+  }
+  ctx.fillText(score, 0, 0);
+  ctx.shadowBlur = 0;
+  ctx.restore();
+
+  // Best line
+  ctx.font = '18px Arial';
+  ctx.fillStyle = 'rgba(255,200,100,0.7)';
+  ctx.fillText(`Your best: ${bestScore}`, cx(), cy() + 20);
+
+  // Tap to retry
+  let t = Date.now() / 1000;
+  let pulse = 0.7 + 0.3 * Math.abs(Math.sin(t * 2.5));
+  ctx.globalAlpha = pulse;
+  ctx.font = 'bold 28px Arial';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowBlur = 12; ctx.shadowColor = '#ff6600';
+  ctx.fillText('TAP TO RETRY', cx(), cy() + 90);
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
+
+  // Share button
+  if (shareVisible) {
+    drawShareButton();
+  }
+}
+
+function drawShareButton() {
+  let bx = W - 70, by = H - 55, bw = 55, bh = 34;
+  ctx.beginPath();
+  ctx.roundRect(bx - bw/2, by - bh/2, bw, bh, 8);
+  ctx.fillStyle = 'rgba(255,120,0,0.85)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,200,80,0.8)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.font = 'bold 13px Arial';
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('SHARE', bx, by);
+
+  // Hit area stored
+  shareBtn = { x: bx - bw/2, y: by - bh/2, w: bw, h: bh };
+}
+
+let shareBtn = null;
+
+function doShare() {
+  let url = `https://balinti.github.io/lava-orbit/?challenge=${score}`;
+  if (navigator.share) {
+    navigator.share({
+      title: 'Lava Orbit',
+      text: `I survived ${score} lava surges. Can you beat me?`,
+      url
+    }).catch(() => {});
+  } else {
+    navigator.clipboard && navigator.clipboard.writeText(url).then(() => {
+      spawnFloater(cx(), cy() + 130, 'LINK COPIED!', '#ffd700', 16);
+    });
+  }
+}
+
+// ─── GAME LOOP ────────────────────────────────────────────────────────────────
+function loop(ts) {
+  update(ts);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ─── ROUNDRECT POLYFILL ───────────────────────────────────────────────────────
+if (!CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r) {
+    this.beginPath();
+    this.moveTo(x + r, y);
+    this.lineTo(x + w - r, y);
+    this.quadraticCurveTo(x + w, y, x + w, y + r);
+    this.lineTo(x + w, y + h - r);
+    this.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    this.lineTo(x + r, y + h);
+    this.quadraticCurveTo(x, y + h, x, y + h - r);
+    this.lineTo(x, y + r);
+    this.quadraticCurveTo(x, y, x + r, y);
+    this.closePath();
+  };
+}
+
+// ─── START ────────────────────────────────────────────────────────────────────
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
